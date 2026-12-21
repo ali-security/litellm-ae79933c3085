@@ -28,6 +28,7 @@ from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.proxy.mcp_server.utils import server_answers_to
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
@@ -940,6 +941,17 @@ def challenge_rejected_credential(
         scope_response.deny(error)
 
 
+def should_add_server_prefix(
+    context: OperationContext,
+    allowed_mcp_servers: Sequence[MCPServer],
+) -> bool:
+    if not context.scoped_server_endpoint or context.mcp_proxy_mode:
+        return True
+    if context.mcp_servers is None or len(context.mcp_servers) != 1 or len(allowed_mcp_servers) != 1:
+        return True
+    return not server_answers_to(allowed_mcp_servers[0], context.mcp_servers[0])
+
+
 async def get_filtered_server_tools(
     server: MCPServer,
     *,
@@ -980,6 +992,7 @@ async def get_filtered_server_tools(
         from litellm.proxy.proxy_server import proxy_logging_obj
 
         listed_generation: Final = global_mcp_server_manager.listed_tools_generation(server.server_id)
+        add_prefix: Final = should_add_server_prefix(context, allowed_mcp_servers)
         if params is None:
             page = ListToolsResult(
                 tools=await global_mcp_server_manager.get_tools_from_server(
@@ -1045,20 +1058,34 @@ async def get_filtered_server_tools(
         else:
             listing_updates.callback(record)
 
-        if mcp_proxy_mode:
-            from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
+        from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
 
-            filtered_tools = [with_mcp_proxy_identity(tool, server.server_id) for tool in filtered_tools]
-        else:
-            filtered_tools = apply_display_name_overrides(filtered_tools, server)
+        display_name_map: Final = server.tool_name_to_display_name or {}
+        presented_tools: Final = (
+            [with_mcp_proxy_identity(tool, server.server_id) for tool in filtered_tools]
+            if mcp_proxy_mode
+            else [
+                tool.model_copy(
+                    update={
+                        "name": display_name_map.get(
+                            strip_known_server_prefix(tool.name, server),
+                            strip_known_server_prefix(tool.name, server),
+                        )
+                    }
+                )
+                for tool in filtered_tools
+            ]
+            if not add_prefix
+            else apply_display_name_overrides(filtered_tools, server)
+        )
 
         verbose_logger.debug(
             "Successfully fetched %s tools from server %s, %s after filtering",
             len(tools),
             server.name,
-            len(filtered_tools),
+            len(presented_tools),
         )
-        return page.model_copy(update={"tools": filtered_tools}), ServerListOk(tool_count=len(filtered_tools))
+        return page.model_copy(update={"tools": presented_tools}), ServerListOk(tool_count=len(presented_tools))
     except MCPUpstreamAuthError as e:
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)
@@ -1095,6 +1122,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         context.protocol_version,
         context.mcp_proxy_mode,
         *((profile_ids,) if profile_ids else ()),
+        *(("scoped_server_endpoint",) if context.scoped_server_endpoint else ()),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -1217,6 +1245,7 @@ async def list_gateway_tools(
         oauth2_headers=oauth_headers,
         raw_headers=headers,
         client_ip=client_ip,
+        scoped_server_endpoint=context.scoped_server_endpoint,
         params=params,
         protocol_version=context.protocol_version,
         log_list_tools_to_spendlogs=log_list_tools_to_spendlogs,
@@ -1413,6 +1442,7 @@ async def fetch_optional_catalog_page(
         extra_headers=extra_headers,
         raw_headers=raw_headers,
         client_ip=client_ip,
+        add_prefix=should_add_server_prefix(context, allowed),
     )
 
 

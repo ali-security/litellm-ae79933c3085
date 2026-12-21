@@ -707,6 +707,7 @@ async def handle_mcp_tool_search(
     mcp_server_auth_headers: dict[str, dict[str, str]] | None = None,
     oauth2_headers: dict[str, str] | None = None,
     raw_headers: dict[str, str] | None = None,
+    scoped_server_endpoint: bool = False,
 ) -> CallToolResult:
     from litellm.proxy.mcp_server.operations import (
         _list_mcp_tools,
@@ -741,6 +742,7 @@ async def handle_mcp_tool_search(
         mcp_server_auth_headers=mcp_server_auth_headers,
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
+        scoped_server_endpoint=scoped_server_endpoint,
         use_tool_list_cache=False,
     )
     results: Final = await search_mcp_tools(
@@ -895,6 +897,7 @@ async def handle_mcp_tool_call(
         _get_allowed_mcp_servers,
         execute_mcp_tool,
         raise_denied_scoped_mcp_access,
+        single_scoped_server,
     )
 
     allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
@@ -917,6 +920,8 @@ async def handle_mcp_tool_call(
 
         raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
 
+    scoped_server: Final = single_scoped_server(mcp_servers, allowed_mcp_servers)
+    effective_server_id: Final = requested_server_id or (scoped_server.server_id if scoped_server is not None else None)
     result: Final = await execute_mcp_tool(
         name=tool_name,
         arguments=arguments,
@@ -929,7 +934,7 @@ async def handle_mcp_tool_call(
         raw_headers=raw_headers,
         client_ip=client_ip,
         litellm_logging_obj=litellm_logging_obj,
-        requested_server_id=requested_server_id,
+        requested_server_id=effective_server_id,
         guardrail_context=guardrail_context,
         guardrail_auth=guardrail_auth,
         incoming_bearer_token=incoming_bearer_token,

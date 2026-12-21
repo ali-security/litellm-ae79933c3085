@@ -19,6 +19,7 @@ import anyio
 from fastapi import HTTPException
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
+    INVALID_PARAMS,
     METHOD_NOT_FOUND,
     CallToolRequest,
     CallToolRequestParams,
@@ -546,6 +547,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    scoped_server_endpoint: bool = False,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -677,6 +679,8 @@ async def _dispatch_virtual_mcp_tool(
         "mcp_tool_search_enabled",
         False,
     ):
+        if scoped_server_endpoint:
+            return None
         return CallToolResult(
             content=[
                 TextContent(
@@ -700,6 +704,7 @@ async def _dispatch_virtual_mcp_tool(
             mcp_server_auth_headers=mcp_server_auth_headers,
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
+            scoped_server_endpoint=scoped_server_endpoint,
         )
 
     if name == AGENT_SEARCH_TOOL_NAME:
@@ -1428,6 +1433,7 @@ async def _get_tools_from_mcp_servers(
     params: PaginatedRequestParams | None = None,
     protocol_version: str | None = None,
     *,
+    scoped_server_endpoint: bool = False,
     record_listing: bool = False,
     request_trace_id: str | None = None,
     enforce_rate_limits: bool = True,
@@ -1558,6 +1564,7 @@ async def _get_tools_from_mcp_servers(
             raw_headers=raw_headers,
             client_ip=client_ip,
             mcp_proxy_mode=mcp_proxy_mode,
+            scoped_server_endpoint=scoped_server_endpoint,
             protocol_version=protocol_version,
         )
 
@@ -1902,6 +1909,7 @@ async def _list_mcp_tools(
     params: PaginatedRequestParams | None = None,
     protocol_version: str | None = None,
     *,
+    scoped_server_endpoint: bool = False,
     record_listing: bool = False,
     use_tool_list_cache: bool = True,
 ) -> AggregateToolListing:
@@ -1936,6 +1944,7 @@ async def _list_mcp_tools(
             list_tools_log_source=list_tools_log_source,
             client_ip=client_ip,
             mcp_proxy_mode=mcp_proxy_mode,
+            scoped_server_endpoint=scoped_server_endpoint,
             record_listing=record_listing,
             params=params,
             protocol_version=protocol_version,
@@ -2078,6 +2087,20 @@ def _resolve_display_name_to_original(
             if display_name == name:
                 return add_server_prefix_to_name(unprefixed_name, get_server_prefix(server))
     return name
+
+
+def _server_has_exact_upstream_tool(server: MCPServer, tool_name: str) -> bool:
+    owned: Final = global_mcp_server_manager.owned_mapping_values(server)
+    return any(
+        (
+            owner := global_mcp_server_manager.tool_name_to_mcp_server_name_mapping.get(
+                add_server_prefix_to_name(tool_name, prefix)
+            )
+        )
+        is not None
+        and normalize_server_name(owner) in owned
+        for prefix in iter_known_server_prefixes(server)
+    )
 
 
 def resolve_native_tool_name_for_server(
@@ -2403,7 +2426,9 @@ async def _execute_mcp_tool(
         for registry_server in global_mcp_server_manager.get_registry().values():
             for known_prefix in iter_known_server_prefixes(registry_server):
                 all_registry_prefixes.add(normalize_server_name(known_prefix))
-        name_is_prefixed = is_tool_name_prefixed(name, known_server_prefixes=all_registry_prefixes)
+        name_is_prefixed = is_tool_name_prefixed(
+            name, known_server_prefixes=all_registry_prefixes
+        ) and not _server_has_exact_upstream_tool(requested_server, name)
 
     first_call_target: Final = await _caller_view_if_admitted(
         requested_server
@@ -2437,7 +2462,11 @@ async def _execute_mcp_tool(
         client_ip=client_ip,
     )
 
-    if requested_server is not None and not name_is_prefixed:
+    resolved_name_is_prefixed: Final = name_is_prefixed and not (
+        requested_server is not None and _server_has_exact_upstream_tool(requested_server, name)
+    )
+
+    if requested_server is not None and not resolved_name_is_prefixed:
         # REST callers may pass server_id with the upstream tool name (no
         # LiteLLM prefix). The first segment is not a registered server
         # prefix, so the whole string is the upstream tool name and may
@@ -2555,7 +2584,11 @@ async def _execute_mcp_tool(
     # Check if tool exists in local registry first (for OpenAPI-based tools)
     # These tools are registered with their prefixed names
     #########################################################
-    local_tool: Final = global_mcp_tool_registry.get_tool(name)
+    local_tool: Final = global_mcp_tool_registry.get_tool(name) or (
+        global_mcp_tool_registry.get_tool(add_server_prefix_to_name(original_tool_name, get_server_prefix(mcp_server)))
+        if mcp_server is not None and mcp_server.spec_path
+        else None
+    )
     checked_server: Final = mcp_server or _server_named(allowed_mcp_servers, server_name)
     call_guardrails: Final = (
         global_mcp_server_manager.guardrails_for_tool_call(server_name, original_tool_name)
@@ -2629,7 +2662,7 @@ async def _execute_mcp_tool(
         if isinstance(hook_result, dict) and "arguments" in hook_result:
             arguments = hook_result["arguments"]
         response = await _dispatch_local_mcp_tool(
-            tool_name=name,
+            tool_name=local_tool.name,
             arguments=arguments,
             mcp_server=mcp_server,
             user_api_key_auth=user_api_key_auth,
@@ -3405,7 +3438,7 @@ async def fire_mcp_tool_call_failure_logging(
     )
 
 
-def _single_scoped_server(
+def single_scoped_server(
     mcp_servers: Sequence[str] | None, allowed_mcp_servers: Sequence[MCPServer]
 ) -> MCPServer | None:
     """The one server a ``/{server_name}/mcp`` path or ``x-mcp-servers`` header scoped this call to.
@@ -3417,6 +3450,21 @@ def _single_scoped_server(
     if mcp_servers is None or len(mcp_servers) != 1 or len(allowed_mcp_servers) != 1:
         return None
     return allowed_mcp_servers[0]
+
+
+_single_scoped_server: Final = single_scoped_server
+
+
+def _resolve_prompt_target(
+    name: str,
+    mcp_servers: Sequence[str] | None,
+    allowed_mcp_servers: Sequence[MCPServer],
+) -> tuple[str, MCPServer | None]:
+    scoped_server: Final = single_scoped_server(mcp_servers, allowed_mcp_servers)
+    if scoped_server is not None:
+        return strip_known_server_prefix(name, scoped_server), scoped_server
+    original_prompt_name, server_name = split_server_prefix_from_name(name)
+    return original_prompt_name, next((s for s in allowed_mcp_servers if s.name == server_name), None)
 
 
 async def resolve_scoped_mcp_server(
@@ -3547,6 +3595,8 @@ async def mcp_get_prompt(
     input_responses: InputResponses | None = None,
     request_state: str | None = None,
     allow_input_required: bool = False,
+    *,
+    scoped_server_endpoint: bool = False,
 ) -> GetPromptResult | InputRequiredResult:
     """
     Fetch a specific MCP prompt, handling both prefixed and unprefixed names.
@@ -3563,11 +3613,10 @@ async def mcp_get_prompt(
             detail="User not allowed to get this prompt.",
         )
 
-    # Extract server name from prefixed prompt name
-    original_prompt_name, server_name = split_server_prefix_from_name(name)
+    original_prompt_name, candidate_server = _resolve_prompt_target(name, mcp_servers, allowed_mcp_servers)
 
     server: Final = await _caller_view_if_admitted(
-        next((s for s in allowed_mcp_servers if s.name == server_name), None),
+        candidate_server,
         allowed_mcp_servers,
         user_api_key_auth,
     )
@@ -3587,6 +3636,24 @@ async def mcp_get_prompt(
     )
 
     await _enforce_mcp_server_rate_limit(user_api_key_auth, server)
+    if scoped_server_endpoint and original_prompt_name != name:
+        try:
+            return await global_mcp_server_manager.get_prompt_from_server(
+                server=server,
+                user_api_key_auth=user_api_key_auth,
+                prompt_name=name,
+                arguments=arguments,
+                mcp_auth_header=server_auth_header,
+                extra_headers=extra_headers,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+                input_responses=input_responses,
+                request_state=request_state,
+                allow_input_required=allow_input_required,
+            )
+        except MCPError as exc:
+            if exc.error.code not in (INVALID_PARAMS, METHOD_NOT_FOUND):
+                raise
     return await global_mcp_server_manager.get_prompt_from_server(
         server=server,
         user_api_key_auth=user_api_key_auth,
@@ -4081,6 +4148,7 @@ async def _execute_mcp_server_tool_call(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             mcp_proxy_mode=context.mcp_proxy_mode,
+            scoped_server_endpoint=context.scoped_server_endpoint,
             incoming_bearer_token=context.incoming_bearer_token,
         )
         if virtual_tool_result is not None:
@@ -4265,6 +4333,7 @@ async def _execute_get_prompt(
         input_responses=params.input_responses,
         request_state=params.request_state,
         allow_input_required=context.wire_compat is WireCompat.MODERN,
+        scoped_server_endpoint=context.scoped_server_endpoint,
     )
 
 
@@ -4394,6 +4463,7 @@ def prepare_context(
     wire_compat: WireCompat = WireCompat.LEGACY,
     protocol_version: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    scoped_server_endpoint: bool = False,
 ) -> OperationContext:
     return OperationContext(
         _caller=user_api_key_auth,
@@ -4407,6 +4477,7 @@ def prepare_context(
         wire_compat=wire_compat,
         protocol_version=protocol_version,
         incoming_bearer_token=incoming_bearer_token,
+        scoped_server_endpoint=scoped_server_endpoint,
     )
 
 

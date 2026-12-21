@@ -1854,3 +1854,261 @@ async def test_scheduled_reload_retries_only_background_oauth_discovery(
     reads.reset_mock()
     await manager.catalog.reload(skip_unchanged=True)
     reads.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("scoped_server_endpoint", "mcp_servers", "server_count", "mcp_proxy_mode", "expected_add_prefix"),
+    [
+        pytest.param(True, ("zapier",), 1, False, False, id="single-server-path-by-alias"),
+        pytest.param(True, ("zapier_srv",), 1, False, False, id="single-server-path-by-server-name"),
+        pytest.param(True, ("srv-1",), 1, False, False, id="single-server-path-by-server-id"),
+        pytest.param(True, ("zapier",), 1, True, True, id="single-server-path-in-mcp-proxy-mode"),
+        pytest.param(False, None, 1, False, True, id="aggregate-endpoint-with-one-allowed-server"),
+        pytest.param(False, ("zapier",), 1, False, True, id="aggregate-endpoint-with-x-mcp-servers-header"),
+        pytest.param(False, ("zapier", "jira"), 2, False, True, id="multi-server-path"),
+        pytest.param(True, ("eng_group",), 1, False, True, id="access-group-path-resolving-to-one-server"),
+        pytest.param(True, ("eng_group",), 2, False, True, id="access-group-path-resolving-to-two-servers"),
+    ],
+)
+def test_should_add_server_prefix_equivalence_classes(
+    scoped_server_endpoint: bool,
+    mcp_servers: tuple[str, ...] | None,
+    server_count: int,
+    mcp_proxy_mode: bool,
+    expected_add_prefix: bool,
+) -> None:
+    server_a: Final = MCPServer(
+        server_id="srv-1",
+        name="zapier_srv",
+        server_name="zapier_srv",
+        alias="zapier",
+        transport=MCPTransport.http,
+        url="https://zapier.example.com/mcp",
+    )
+    server_b: Final = MCPServer(
+        server_id="srv-2",
+        name="jira_srv",
+        server_name="jira_srv",
+        alias="jira",
+        transport=MCPTransport.http,
+        url="https://jira.example.com/mcp",
+    )
+    allowed: Final = [server_a] if server_count == 1 else [server_a, server_b]
+    context: Final = prepare_context(
+        UserAPIKeyAuth(api_key="test-key"),
+        mcp_servers=mcp_servers,
+        mcp_proxy_mode=mcp_proxy_mode,
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+
+    assert catalog.should_add_server_prefix(context, allowed) is expected_add_prefix
+
+
+def test_pagination_cursor_scope_isolates_single_server_endpoint() -> None:
+    server: Final = MCPServer(
+        server_id="tickets",
+        name="tickets",
+        alias="tickets",
+        transport=MCPTransport.http,
+        url="https://tickets.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+
+    aggregate_scope: Final = catalog._caller_scope(
+        prepare_context(caller, mcp_servers=["tickets"], scoped_server_endpoint=False),
+        [server],
+    )
+    single_server_scope: Final = catalog._caller_scope(
+        prepare_context(caller, mcp_servers=["tickets"], scoped_server_endpoint=True),
+        [server],
+    )
+
+    assert aggregate_scope != single_server_scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped_server_endpoint", [True, False])
+async def test_single_server_endpoint_omits_prefix_for_optional_catalogs(
+    monkeypatch: pytest.MonkeyPatch,
+    scoped_server_endpoint: bool,
+) -> None:
+    from mcp.types import (
+        ListPromptsRequest,
+        ListPromptsResult,
+        ListResourcesRequest,
+        ListResourcesResult,
+        ListResourceTemplatesRequest,
+        ListResourceTemplatesResult,
+        Prompt,
+        Resource,
+        ResourceTemplate,
+    )
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+    manager: Final = MCPServerManager()
+
+    class _FakeClient:
+        async def list_page(self, request: object) -> object:
+            if isinstance(request, ListPromptsRequest):
+                return ListPromptsResult(prompts=[Prompt(name="summarize")])
+            if isinstance(request, ListResourcesRequest):
+                return ListResourcesResult(resources=[Resource(uri="docs://readme", name="readme")])
+            if isinstance(request, ListResourceTemplatesRequest):
+                return ListResourceTemplatesResult(
+                    resourceTemplates=[ResourceTemplate(uriTemplate="docs://{slug}", name="doc_page")]
+                )
+            raise AssertionError(f"unexpected request: {request!r}")
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    prompts_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListPromptsRequest(), server, [server], None
+    )
+    resources_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListResourcesRequest(), server, [server], None
+    )
+    templates_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListResourceTemplatesRequest(), server, [server], None
+    )
+
+    assert isinstance(prompts_page, ListPromptsResult)
+    assert isinstance(resources_page, ListResourcesResult)
+    assert isinstance(templates_page, ListResourceTemplatesResult)
+    expected_prefix: Final = "" if scoped_server_endpoint else "docs-"
+    assert [p.name for p in prompts_page.prompts] == [f"{expected_prefix}summarize"]
+    assert [r.name for r in resources_page.resources] == [f"{expected_prefix}readme"]
+    assert [t.name for t in templates_page.resource_templates] == [f"{expected_prefix}doc_page"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scoped_server_endpoint", "mcp_servers", "expected_tool_name"),
+    [
+        pytest.param(True, ["zapier"], "send_email", id="single-server-path-unprefixed"),
+        pytest.param(False, ["zapier"], "zapier-send_email", id="x-mcp-servers-header-prefixed"),
+        pytest.param(True, ["eng_group"], "zapier-send_email", id="access-group-path-prefixed"),
+    ],
+)
+async def test_get_filtered_server_tools_prefix_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    scoped_server_endpoint: bool,
+    mcp_servers: list[str],
+    expected_tool_name: str,
+) -> None:
+    from mcp.types import Tool
+
+    server: Final = MCPServer(
+        server_id="srv-zapier",
+        name="zapier_srv",
+        alias="zapier",
+        transport=MCPTransport.http,
+        url="https://zapier.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=mcp_servers,
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+    manager: Final = MCPServerManager()
+
+    async def fake_get_tools_page(
+        *,
+        server: MCPServer,
+        add_prefix: bool = True,
+        **kwargs: object,
+    ) -> ListToolsResult:
+        raw_tool: Final = Tool(name="send_email", inputSchema={})
+        return ListToolsResult(tools=manager._create_prefixed_tools([raw_tool], server, add_prefix=add_prefix))
+
+    monkeypatch.setattr(manager, "get_tools_page", fake_get_tools_page)
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.operations.filter_tools_by_key_team_permissions",
+        AsyncMock(side_effect=lambda tools, server_id, user_api_key_auth, **_kwargs: tools),
+    )
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    assert [tool.name for tool in page_result.tools] == [expected_tool_name]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_preserves_native_prefix_like_tool_identities_during_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allowed_tools=["read", "docs-search"],
+        tool_name_to_display_name={"docs-search": "Docs Search"},
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        user_id="alice",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm-docs",
+            mcp_tool_permissions={"srv-docs": ["read", "docs-search"]},
+        ),
+    )
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=True,
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    async def fake_get_tools_page(
+        *,
+        server: MCPServer,
+        add_prefix: bool = True,
+        **kwargs: object,
+    ) -> ListToolsResult:
+        raw_tools: Final = [
+            Tool(name="read", inputSchema={}),
+            Tool(name="docs-read", inputSchema={}),
+            Tool(name="docs-search", inputSchema={}),
+        ]
+        return ListToolsResult(tools=manager._create_prefixed_tools(raw_tools, server, add_prefix=add_prefix))
+
+    monkeypatch.setattr(manager, "get_tools_page", fake_get_tools_page)
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    # docs-read is NOT granted (key only has read and docs-search) and must NOT be stripped to read;
+    # docs-search IS allowed and keeps its display-name override without being stripped to search.
+    assert [tool.name for tool in page_result.tools] == ["read", "Docs Search"]

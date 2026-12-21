@@ -5600,6 +5600,7 @@ class MCPServerManager:
         extra_headers: Mapping[str, str] | None = None,
         raw_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        add_prefix: bool = True,
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
@@ -5643,13 +5644,19 @@ class MCPServerManager:
             raise
         match page:
             case ListPromptsResult():
-                return page.model_copy(update={"prompts": self._create_prefixed_prompts(page.prompts, server)})
+                return page.model_copy(
+                    update={"prompts": self._create_prefixed_prompts(page.prompts, server, add_prefix=add_prefix)}
+                )
             case ListResourcesResult():
-                return page.model_copy(update={"resources": self._create_prefixed_resources(page.resources, server)})
+                return page.model_copy(
+                    update={"resources": self._create_prefixed_resources(page.resources, server, add_prefix=add_prefix)}
+                )
             case ListResourceTemplatesResult():
                 return page.model_copy(
                     update={
-                        "resource_templates": self._create_prefixed_resource_templates(page.resource_templates, server)
+                        "resource_templates": self._create_prefixed_resource_templates(
+                            page.resource_templates, server, add_prefix=add_prefix
+                        )
                     }
                 )
             case _:
