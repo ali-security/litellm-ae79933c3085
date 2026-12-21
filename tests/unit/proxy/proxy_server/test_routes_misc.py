@@ -7,6 +7,7 @@ Routes covered:
 - GET /get_logo_url
 - GET /get_image
 - GET /get_favicon
+- /assistants and /threads (removed, must not be served)
 """
 
 from __future__ import annotations
@@ -364,3 +365,83 @@ def test_get_favicon_invalid_custom_path_falls_back(client, monkeypatch):
     response = client.get("/get_favicon")
     assert response.status_code == 200
     assert len(response.content) > 0
+
+
+# ---------------------------------------------------------------------------
+# Removed /assistants and /threads routes (CVE-2026-154864)
+# ---------------------------------------------------------------------------
+
+_REMOVED_ASSISTANTS_ROUTES = [
+    ("GET", "/v1/assistants", "aget_assistants"),
+    ("GET", "/assistants", "aget_assistants"),
+    ("POST", "/v1/assistants", "acreate_assistants"),
+    ("POST", "/assistants", "acreate_assistants"),
+    ("DELETE", "/v1/assistants/asst_victim", "adelete_assistant"),
+    ("DELETE", "/assistants/asst_victim", "adelete_assistant"),
+    ("POST", "/v1/threads", "acreate_thread"),
+    ("POST", "/threads", "acreate_thread"),
+    ("GET", "/v1/threads/thread_victim", "aget_thread"),
+    ("GET", "/threads/thread_victim", "aget_thread"),
+    ("POST", "/v1/threads/thread_victim/messages", "a_add_message"),
+    ("POST", "/threads/thread_victim/messages", "a_add_message"),
+    ("GET", "/v1/threads/thread_victim/messages", "aget_messages"),
+    ("GET", "/threads/thread_victim/messages", "aget_messages"),
+    ("POST", "/v1/threads/thread_victim/runs", "arun_thread"),
+    ("POST", "/threads/thread_victim/runs", "arun_thread"),
+]
+
+
+@pytest.mark.parametrize(("method", "path", "router_method"), _REMOVED_ASSISTANTS_ROUTES)
+def test_assistants_and_threads_routes_are_not_served(client, auth_as, monkeypatch, method, path, router_method):
+    """A key without ownership of the proxy's shared assistants/threads must not reach
+    them: the routes forwarded every caller to the same upstream account with no
+    per-key authorization, so they are no longer registered on the proxy."""
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    fake_router = MagicMock()
+    called = AsyncMock(return_value={"id": "victim", "object": "leaked"})
+    setattr(fake_router, router_method, called)
+    monkeypatch.setattr(ps, "llm_router", fake_router)
+    monkeypatch.setattr(
+        ps,
+        "proxy_logging_obj",
+        MagicMock(post_call_failure_hook=AsyncMock(), update_request_status=AsyncMock()),
+    )
+
+    async def _add_data(data, **kwargs):
+        return data
+
+    monkeypatch.setattr(ps, "add_litellm_data_to_request", _add_data)
+
+    with auth_as(LitellmUserRoles.INTERNAL_USER, user_id="attacker", api_key="sk-attacker"):
+        response = client.request(
+            method,
+            path,
+            json={"assistant_id": "asst_victim", "model": "gpt-4"} if method == "POST" else None,
+        )
+
+    assert response.status_code in (404, 405), response.text
+    assert "leaked" not in response.text
+    called.assert_not_awaited()
+
+
+def test_assistants_and_threads_routes_are_not_registered(app):
+    from fastapi.routing import APIRoute
+
+    removed_paths = {
+        "/v1/assistants",
+        "/assistants",
+        "/v1/assistants/{assistant_id:path}",
+        "/assistants/{assistant_id:path}",
+        "/v1/threads",
+        "/threads",
+        "/v1/threads/{thread_id}",
+        "/threads/{thread_id}",
+        "/v1/threads/{thread_id}/messages",
+        "/threads/{thread_id}/messages",
+        "/v1/threads/{thread_id}/runs",
+        "/threads/{thread_id}/runs",
+    }
+    registered = {route.path for route in app.routes if isinstance(route, APIRoute)}
+    assert registered.isdisjoint(removed_paths), sorted(registered & removed_paths)

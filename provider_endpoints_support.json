@@ -536,7 +536,6 @@
         "a2a": true,
         "generateContent": true,
         "vector_stores_search": true,
-        "assistants": true,
         "fine_tuning": true
       }
     },
@@ -3023,7 +3022,6 @@
         "vector_store_files": true,
         "vector_stores_create": true,
         "vector_stores_search": true,
-        "assistants": true,
         "container_files": true,
         "fine_tuning": true,
         "image_variations": true,
@@ -3081,8 +3079,7 @@
         "interactions": false,
         "systemone": false,
         "a2a": false,
-        "generateContent": false,
-        "assistants": true
+        "generateContent": false
       }
     },
     "openrouter": {
@@ -5541,13 +5538,6 @@
       "leftnav_label": "/guardrails/apply_guardrail",
       "provider_json_field": "apply_guardrail",
       "url": "https://docs.litellm.ai/docs/apply_guardrail"
-    },
-    "assistants": {
-      "docs_label": "assistants",
-      "display_name": "OpenAI Assistants API",
-      "leftnav_label": "/assistants",
-      "provider_json_field": "assistants",
-      "url": "https://docs.litellm.ai/docs/assistants"
     },
     "audio_transcription": {
       "docs_label": "audio_transcription",

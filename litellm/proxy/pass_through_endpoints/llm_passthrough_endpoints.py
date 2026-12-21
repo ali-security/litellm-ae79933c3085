@@ -3390,8 +3390,6 @@ async def openai_proxy_route(
     Examples:
         Standard route:
         - /openai/v1/chat/completions
-        - /openai/v1/assistants
-        - /openai/v1/threads
 
         Dedicated passthrough (for Responses API):
         - /openai_passthrough/v1/responses
